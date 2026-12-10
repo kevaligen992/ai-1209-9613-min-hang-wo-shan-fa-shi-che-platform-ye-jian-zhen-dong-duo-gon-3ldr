@@ -9,6 +9,7 @@ from turbofan_tip_vib.flutter_shard_sum.contracts import (
     ShardAccumulator,
     ShardDigestConflictError,
     ShardReductionError,
+    StationShardStats,
     build_payload_digest,
 )
 
@@ -20,6 +21,24 @@ def _to_dec(val: float) -> Decimal:
     if not math.isfinite(val):
         raise ShardReductionError(f"non-finite value encountered during shard reduction: {val}")
     return Decimal(str(val))
+
+
+def _station_digest_rows(station_stats: dict[str, StationShardStats]) -> list[list[object]]:
+    rows: list[list[object]] = []
+    for st_id in sorted(station_stats):
+        st = station_stats[st_id]
+        rows.append(
+            [
+                st_id,
+                st.active_count,
+                str(st.sum_harmonic_z.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                str(st.sum_amp_z.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                str(st.sum_clearance_z.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                str(st.max_harmonic_z.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                str(st.max_amp_z.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+            ]
+        )
+    return rows
 
 
 class FlutterShardSumService:
@@ -82,6 +101,7 @@ class FlutterShardSumService:
         g_a = Decimal("0")
         g_h = Decimal("0")
         station_counts: dict[str, int] = {}
+        stats_acc: dict[str, list] = {}
         active_keys: list[tuple[str, int, int, str]] = []
 
         for feat in ordered:
@@ -120,6 +140,31 @@ class FlutterShardSumService:
             g_a += err * x_a
             g_h += err * x_h
 
+            st = stats_acc.get(feat.station_id)
+            if st is None:
+                st = [0] + [Decimal("0")] * 10 + [Decimal("-Infinity"), Decimal("-Infinity")]
+                stats_acc[feat.station_id] = st
+            st[0] += 1
+            st[1] += wt * x_b
+            st[2] += wt * x_c
+            st[3] += wt * x_a
+            st[4] += wt * x_h
+            st[5] += wt * y
+            st[6] += wt * rpm
+            st[7] += err * x_b
+            st[8] += err * x_c
+            st[9] += err * x_a
+            st[10] += err * x_h
+            if x_h > st[11]:
+                st[11] = x_h
+            if x_a > st[12]:
+                st[12] = x_a
+
+        station_stats = {
+            st_id: StationShardStats.from_accumulator(vals)
+            for st_id, vals in stats_acc.items()
+        }
+
         canon_digest = build_payload_digest(
             {
                 "rev": rev,
@@ -129,6 +174,7 @@ class FlutterShardSumService:
                 "sum_c": str(sum_c.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
                 "sum_a": str(sum_a.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
                 "sum_h": str(sum_h.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                "stations": _station_digest_rows(station_stats),
             }
         )
 
@@ -149,6 +195,7 @@ class FlutterShardSumService:
             grad_amp=g_a,
             grad_harmonic=g_h,
             station_counts=station_counts,
+            station_stats=station_stats,
             canonical_digest=canon_digest,
         )
 
@@ -179,6 +226,7 @@ class FlutterShardSumService:
         g_a = Decimal("0")
         g_h = Decimal("0")
         merged_stations: dict[str, int] = {}
+        merged_stats: dict[str, StationShardStats] = {}
 
         for shard in ordered_shards:
             if (shard.calibration_rev and rev and shard.calibration_rev != rev) or (
@@ -202,6 +250,9 @@ class FlutterShardSumService:
             g_h += shard.grad_harmonic
             for st_id, cnt in shard.station_counts.items():
                 merged_stations[st_id] = merged_stations.get(st_id, 0) + cnt
+            for st_id, st_stats in shard.station_stats.items():
+                prev = merged_stats.get(st_id)
+                merged_stats[st_id] = st_stats if prev is None else prev.merged_with(st_stats)
 
         merged_digest = build_payload_digest(
             {
@@ -211,6 +262,7 @@ class FlutterShardSumService:
                 "sum_c": str(sum_c.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
                 "sum_a": str(sum_a.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
                 "sum_h": str(sum_h.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                "stations": _station_digest_rows(merged_stats),
             }
         )
 
@@ -231,7 +283,107 @@ class FlutterShardSumService:
             grad_amp=g_a,
             grad_harmonic=g_h,
             station_counts=merged_stations,
+            station_stats=merged_stats,
             canonical_digest=merged_digest,
+        )
+
+    def adjust_shard_for_station_verdicts(
+        self,
+        shard: ShardAccumulator,
+        quarantined_stations: Iterable[str] = (),
+        damped_stations: Iterable[str] = (),
+        damping_factor: float = 1.0,
+    ) -> ShardAccumulator:
+        """Rebuild a shard after station adjudication.
+
+        Quarantined stations are excluded entirely (their evidence lives in the
+        quarantine ledger, not the main ledger). Damped stations keep their sample
+        count but contribute weight/gradient sums scaled by ``damping_factor``;
+        their raw label/rpm sums are preserved for audit. Rebuilding from the
+        exact per-station Decimal decomposition keeps the result identical for
+        any micro-batch split or input permutation.
+        """
+        quarantined = set(quarantined_stations)
+        damped = set(damped_stations) - quarantined
+        if not quarantined and not damped:
+            return shard
+        if not shard.station_stats:
+            raise ShardReductionError(
+                f"shard {shard.shard_id} lacks per-station statistics; cannot apply station verdicts"
+            )
+        unknown = (quarantined | damped) - set(shard.station_stats)
+        if unknown:
+            raise ShardReductionError(
+                f"station verdicts reference stations absent from shard {shard.shard_id}: {sorted(unknown)}"
+            )
+        factor = _to_dec(float(damping_factor))
+        if factor < 0:
+            raise ShardReductionError("damping_factor must be non-negative")
+
+        active_count = 0
+        sum_b = Decimal("0")
+        sum_c = Decimal("0")
+        sum_a = Decimal("0")
+        sum_h = Decimal("0")
+        sum_y = Decimal("0")
+        sum_rpm = Decimal("0")
+        g_b = Decimal("0")
+        g_c = Decimal("0")
+        g_a = Decimal("0")
+        g_h = Decimal("0")
+        kept_counts: dict[str, int] = {}
+        kept_stats: dict[str, StationShardStats] = {}
+
+        for st_id in sorted(shard.station_stats):
+            if st_id in quarantined:
+                continue
+            st = shard.station_stats[st_id]
+            scale = factor if st_id in damped else Decimal("1")
+            active_count += st.active_count
+            kept_counts[st_id] = st.active_count
+            kept_stats[st_id] = st
+            sum_b += st.sum_weight * scale
+            sum_c += st.sum_clearance_z * scale
+            sum_a += st.sum_amp_z * scale
+            sum_h += st.sum_harmonic_z * scale
+            sum_y += st.sum_label
+            sum_rpm += st.sum_rpm
+            g_b += st.grad_bias * scale
+            g_c += st.grad_clearance * scale
+            g_a += st.grad_amp * scale
+            g_h += st.grad_harmonic * scale
+
+        adjusted_digest = build_payload_digest(
+            {
+                "rev": shard.calibration_rev,
+                "digest": shard.config_digest,
+                "active_count": active_count,
+                "sum_c": str(sum_c.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                "sum_a": str(sum_a.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                "sum_h": str(sum_h.quantize(QUANT_STEP, rounding=ROUND_HALF_EVEN)),
+                "stations": _station_digest_rows(kept_stats),
+            }
+        )
+
+        return ShardAccumulator(
+            shard_id=shard.shard_id,
+            calibration_rev=shard.calibration_rev,
+            config_digest=shard.config_digest,
+            active_count=active_count,
+            masked_count=shard.masked_count,
+            sum_bias=sum_b,
+            sum_clearance_z=sum_c,
+            sum_amp_z=sum_a,
+            sum_harmonic_z=sum_h,
+            sum_label=sum_y,
+            sum_rpm=sum_rpm,
+            grad_bias=g_b,
+            grad_clearance=g_c,
+            grad_amp=g_a,
+            grad_harmonic=g_h,
+            station_counts=kept_counts,
+            station_stats=kept_stats,
+            canonical_digest=adjusted_digest,
         )
 
     def reduce_exact_decimal_sum(

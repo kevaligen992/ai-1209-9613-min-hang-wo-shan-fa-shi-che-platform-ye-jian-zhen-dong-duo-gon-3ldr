@@ -30,6 +30,39 @@ class StationGateDecision:
     damped: bool
     quarantined: bool
     reason: str
+    neighbor_ref: float = 0.0
+    deviation: float = 0.0
+
+
+@dataclass(frozen=True)
+class StationAdjudication:
+    """Neighbor-referenced per-station verdicts computed over a merged shard."""
+
+    decisions: tuple[StationGateDecision, ...]
+    log_partition: float
+    quarantined_stations: tuple[str, ...]
+    damped_stations: tuple[str, ...]
+
+    def to_dict(self) -> dict[str, Any]:
+        return {
+            "quarantined_stations": list(self.quarantined_stations),
+            "damped_stations": list(self.damped_stations),
+            "log_partition": self.log_partition,
+            "decisions": [
+                {
+                    "station_id": d.station_id,
+                    "harmonic_z": d.harmonic_z,
+                    "amp_z": d.amp_z,
+                    "risk_weight": d.risk_weight,
+                    "damped": d.damped,
+                    "quarantined": d.quarantined,
+                    "reason": d.reason,
+                    "neighbor_ref": d.neighbor_ref,
+                    "deviation": d.deviation,
+                }
+                for d in self.decisions
+            ],
+        }
 
 
 @dataclass(frozen=True)
@@ -41,6 +74,7 @@ class GateAdmissionResult:
     quarantined_reasons: tuple[str, ...]
     harmonic_log_partition: float
     station_decisions: tuple[StationGateDecision, ...] = field(default_factory=tuple)
+    quarantined_stations: tuple[str, ...] = field(default_factory=tuple)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,6 +83,7 @@ class GateAdmissionResult:
             "config_digest": self.config_digest,
             "damped_stations": list(self.damped_stations),
             "quarantined_reasons": list(self.quarantined_reasons),
+            "quarantined_stations": list(self.quarantined_stations),
             "harmonic_log_partition": self.harmonic_log_partition,
             "decision_count": len(self.station_decisions),
         }

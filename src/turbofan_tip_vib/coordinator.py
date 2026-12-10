@@ -36,6 +36,7 @@ class IngestExecutionReport:
     future_fenced_frames: int
     damped_stations: tuple[str, ...]
     updated_weights: tuple[float, float, float, float]
+    quarantined_stations: tuple[str, ...] = ()
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -49,6 +50,7 @@ class IngestExecutionReport:
             "masked_frames": self.masked_frames,
             "future_fenced_frames": self.future_fenced_frames,
             "damped_stations": list(self.damped_stations),
+            "quarantined_stations": list(self.quarantined_stations),
             "updated_weights": list(self.updated_weights),
         }
 
@@ -125,7 +127,6 @@ class TestcellCoordinator:
         micro_batches = self.feed.split_micro_batches(feed_report.frames, max(1, batch_size))
 
         bucket_id = f"batch-{idempotency_key}"
-        self.accum.open_bucket(bucket_id, cal)
         shards = []
         for idx, mb in enumerate(micro_batches):
             masked = self.masker.scale_and_mask_batch(mb, cal)
@@ -137,24 +138,51 @@ class TestcellCoordinator:
                 config_digest=cal.config_digest,
             )
             shards.append(shard)
-            self.accum.fold_shard(bucket_id, shard, cal)
 
         merged_shard = (
             self.reducer.merge_shards(shards, target_shard_id=bucket_id)
             if shards
             else self.reducer.reduce_shard((), snap.weights, shard_id=bucket_id, calibration_rev=cal.version_id, config_digest=cal.config_digest)
         )
+        adjudication = self.gate.adjudicate_stations(merged_shard, cal)
+        adjusted_shard = self.reducer.adjust_shard_for_station_verdicts(
+            merged_shard,
+            quarantined_stations=adjudication.quarantined_stations,
+            damped_stations=adjudication.damped_stations,
+            damping_factor=cal.burst_damping_factor,
+        )
+        self.accum.open_bucket(bucket_id, cal)
+        self.accum.fold_shard(bucket_id, adjusted_shard, cal)
         step_result = self.accum.finalize_step(bucket_id, snap.weights, cal)
         frame_seqs = tuple(sorted({f.frame_seq for f in frames}))
 
         admission = self.gate.evaluate_admission(
-            shard=merged_shard,
+            shard=adjusted_shard,
             step_result=step_result,
             calibration=cal,
             ledger_snapshot=snap,
             frame_seqs=frame_seqs,
             retracted_seqs=retracted_seqs,
+            adjudication=adjudication,
         )
+        for decision in adjudication.decisions:
+            if decision.quarantined:
+                self.store.record_quarantine(
+                    QuarantineRecord(
+                        frame_seq=frame_seqs[0] if frame_seqs else -1,
+                        version_id=cal.version_id,
+                        reason=f"station_intercept:{decision.station_id}",
+                        detail={
+                            "idempotency_key": idempotency_key,
+                            "station_id": decision.station_id,
+                            "harmonic_z": decision.harmonic_z,
+                            "amp_z": decision.amp_z,
+                            "neighbor_ref": decision.neighbor_ref,
+                            "deviation": decision.deviation,
+                            "frame_seqs": list(frame_seqs),
+                        },
+                    )
+                )
         if not admission.admitted:
             self.store.record_quarantine(
                 QuarantineRecord(
@@ -176,6 +204,7 @@ class TestcellCoordinator:
                 future_fenced_frames=feed_report.future_fenced_count,
                 damped_stations=admission.damped_stations,
                 updated_weights=snap.weights,
+                quarantined_stations=admission.quarantined_stations,
             )
 
         payload_digest = build_payload_digest(
@@ -183,7 +212,7 @@ class TestcellCoordinator:
                 "idempotency_key": idempotency_key,
                 "version_id": cal.version_id,
                 "config_digest": cal.config_digest,
-                "canonical_digest": merged_shard.canonical_digest,
+                "canonical_digest": adjusted_shard.canonical_digest,
                 "frame_seqs": list(frame_seqs),
             }
         )
@@ -193,7 +222,7 @@ class TestcellCoordinator:
                 version_id=cal.version_id,
                 config_digest=cal.config_digest,
                 frame_seqs=frame_seqs,
-                sample_count=feed_report.active_count,
+                sample_count=adjusted_shard.active_count,
                 weight_delta=step_result.weight_delta,
                 payload_digest=payload_digest,
             ),
@@ -211,6 +240,7 @@ class TestcellCoordinator:
             future_fenced_frames=feed_report.future_fenced_count,
             damped_stations=admission.damped_stations,
             updated_weights=commit.weights,
+            quarantined_stations=admission.quarantined_stations,
         )
 
     def run_demo(self) -> dict[str, Any]:
@@ -281,8 +311,32 @@ class TestcellCoordinator:
             and abs(sum(surge_report.probabilities) - 1.0) < 1e-9
         )
 
+        burst_frames = list(
+            self.replay.generate_synthetic_frames(
+                32, seed=4242, base_ts_ms=20_000, include_faults=True, start_frame_seq=300
+            )
+        )
+        burst_frames.append(
+            StationFrame(
+                sample_id="BURST-RUNAWAY-1",
+                frame_seq=301,
+                station_id="ST-03",
+                blade_index=5,
+                rpm=9800.0,
+                capture_ts_ms=21_000,
+                tip_clearance_um=1452.0,
+                vib_amp_um=44.0,
+                harmonic_db=238.0,
+                flutter_label=0.95,
+            )
+        )
+        adjudication_parity = self.replay.verify_adjudication_parity(
+            tuple(burst_frames), cal, window_cutoff_ms=50_000
+        )
+
+        ok = parity.all_passed and offset_finite and surge_ok and adjudication_parity.all_passed
         return {
-            "status": "ok" if (parity.all_passed and offset_finite and surge_ok) else "failed",
+            "status": "ok" if ok else "failed",
             "parity": parity.to_dict(),
             "offset_moment": {
                 "mean": moment.mean,
@@ -294,6 +348,7 @@ class TestcellCoordinator:
                 "probabilities": list(surge_report.probabilities),
                 "surge_ok": surge_ok,
             },
+            "adjudication_parity": adjudication_parity.to_dict(),
         }
 
 

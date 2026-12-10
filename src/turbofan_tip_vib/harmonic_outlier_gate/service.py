@@ -9,9 +9,18 @@ from turbofan_tip_vib.harmonic_outlier_gate.contracts import (
     GateAdmissionResult,
     HarmonicWeightReport,
     StaleVersionGateError,
+    StationAdjudication,
     StationGateDecision,
 )
 from turbofan_tip_vib.rotor_grad_accum.contracts import OptimizerStepResult
+
+
+def _median_sorted(values: list[float]) -> float:
+    n = len(values)
+    mid = n // 2
+    if n % 2 == 1:
+        return values[mid]
+    return (values[mid - 1] + values[mid]) / 2.0
 
 
 class HarmonicOutlierGateService:
@@ -90,6 +99,116 @@ class HarmonicOutlierGateService:
             all_masked=False,
         )
 
+    def adjudicate_stations(
+        self,
+        shard: ShardAccumulator,
+        calibration: CalibrationVersion,
+    ) -> StationAdjudication:
+        """Decide per station — referencing neighboring stations — intercept vs. damp.
+
+        A station whose peak harmonic level deviates extremely upward from the
+        median of its peer stations' peaks is intercepted (quarantined): a lone
+        runaway, most likely a probe fault or blind-zone corruption, is kept out
+        of the main ledger while its evidence is preserved. A station that is
+        elevated but corroborated by its neighbors (machine-wide surge, a
+        possible early-resonance precursor) is damped rather than dropped.
+        Verdicts are a pure function of the merged shard's exact per-station
+        sums and peaks, so any micro-batch split or input permutation yields
+        identical decisions.
+        """
+        stats = shard.station_stats
+        if not stats:
+            return StationAdjudication(
+                decisions=(),
+                log_partition=0.0,
+                quarantined_stations=(),
+                damped_stations=(),
+            )
+
+        station_ids = tuple(sorted(stats.keys()))
+        harmonic_peaks = {st_id: stats[st_id].harmonic_peak() for st_id in station_ids}
+        amp_peaks = {st_id: stats[st_id].amp_peak() for st_id in station_ids}
+        harmonic_means = {st_id: stats[st_id].harmonic_mean() for st_id in station_ids}
+        amp_means = {st_id: stats[st_id].amp_mean() for st_id in station_ids}
+        clearance_means = {st_id: stats[st_id].clearance_mean() for st_id in station_ids}
+
+        logits = [
+            2.0 * harmonic_peaks[st_id] + 0.5 * amp_peaks[st_id] - 0.1 * clearance_means[st_id]
+            for st_id in station_ids
+        ]
+        weight_report = self.compute_harmonic_risk_weights(
+            station_ids, logits, [True] * len(station_ids)
+        )
+
+        threshold = float(calibration.burst_z_threshold)
+        intercept_margin = 2.0 * threshold
+        damping = float(calibration.burst_damping_factor)
+
+        decisions: list[StationGateDecision] = []
+        damped_stations: list[str] = []
+        quarantined_stations: list[str] = []
+
+        for idx, st_id in enumerate(station_ids):
+            h_z = harmonic_peaks[st_id]
+            a_z = amp_peaks[st_id]
+            peers = sorted(harmonic_peaks[other] for other in station_ids if other != st_id)
+            neighbor_ref = _median_sorted(peers) if peers else 0.0
+            deviation = h_z - neighbor_ref
+            level = max(abs(h_z), abs(a_z))
+            prob = weight_report.probabilities[idx]
+
+            if deviation > intercept_margin and level > threshold:
+                quarantined_stations.append(st_id)
+                decisions.append(
+                    StationGateDecision(
+                        station_id=st_id,
+                        harmonic_z=harmonic_means[st_id],
+                        amp_z=amp_means[st_id],
+                        risk_weight=0.0,
+                        damped=False,
+                        quarantined=True,
+                        reason="neighbor_deviant_harmonic_intercept",
+                        neighbor_ref=neighbor_ref,
+                        deviation=deviation,
+                    )
+                )
+            elif level > threshold:
+                damped_stations.append(st_id)
+                decisions.append(
+                    StationGateDecision(
+                        station_id=st_id,
+                        harmonic_z=harmonic_means[st_id],
+                        amp_z=amp_means[st_id],
+                        risk_weight=prob * damping,
+                        damped=True,
+                        quarantined=False,
+                        reason="harmonic_burst_damped",
+                        neighbor_ref=neighbor_ref,
+                        deviation=deviation,
+                    )
+                )
+            else:
+                decisions.append(
+                    StationGateDecision(
+                        station_id=st_id,
+                        harmonic_z=harmonic_means[st_id],
+                        amp_z=amp_means[st_id],
+                        risk_weight=prob,
+                        damped=False,
+                        quarantined=False,
+                        reason="nominal",
+                        neighbor_ref=neighbor_ref,
+                        deviation=deviation,
+                    )
+                )
+
+        return StationAdjudication(
+            decisions=tuple(decisions),
+            log_partition=weight_report.log_partition,
+            quarantined_stations=tuple(quarantined_stations),
+            damped_stations=tuple(damped_stations),
+        )
+
     def evaluate_admission(
         self,
         shard: ShardAccumulator,
@@ -98,6 +217,7 @@ class HarmonicOutlierGateService:
         ledger_snapshot: LedgerSnapshot,
         frame_seqs: Sequence[int],
         retracted_seqs: set[int] | None = None,
+        adjudication: StationAdjudication | None = None,
     ) -> GateAdmissionResult:
         self.sync_ledger_version(ledger_snapshot)
         retracted = retracted_seqs or set()
@@ -123,70 +243,18 @@ class HarmonicOutlierGateService:
                 quarantined_reasons.append("non_finite_weight")
                 break
 
-        means = shard.feature_means()
-        clearance_mean_z = means[1]
-        amp_mean_z = means[2]
-        harmonic_mean_z = means[3]
-
-        station_names = tuple(sorted(shard.station_counts.keys()))
-        if station_names:
-            logits = [
-                harmonic_mean_z * 2.0 + 0.5 * amp_mean_z - 0.1 * clearance_mean_z
-                for _ in station_names
-            ]
-            masks = [True for _ in station_names]
-            weight_report = self.compute_harmonic_risk_weights(station_names, logits, masks)
-        else:
-            weight_report = HarmonicWeightReport(
-                station_ids=(),
-                probabilities=(),
-                log_partition=0.0,
-                max_logit=0.0,
-                all_masked=True,
-            )
-
-        decisions: list[StationGateDecision] = []
-        damped_stations: list[str] = []
-        burst_hit = (
-            abs(harmonic_mean_z) > calibration.burst_z_threshold
-            or abs(amp_mean_z) > calibration.burst_z_threshold
-        )
-
-        for st_id, prob in zip(weight_report.station_ids, weight_report.probabilities):
-            if burst_hit:
-                damped_stations.append(st_id)
-                self._damped_history[st_id] = self._damped_history.get(st_id, 0) + 1
-                decisions.append(
-                    StationGateDecision(
-                        station_id=st_id,
-                        harmonic_z=harmonic_mean_z,
-                        amp_z=amp_mean_z,
-                        risk_weight=prob * calibration.burst_damping_factor,
-                        damped=True,
-                        quarantined=False,
-                        reason="harmonic_burst_damped",
-                    )
-                )
-            else:
-                decisions.append(
-                    StationGateDecision(
-                        station_id=st_id,
-                        harmonic_z=harmonic_mean_z,
-                        amp_z=amp_mean_z,
-                        risk_weight=prob,
-                        damped=False,
-                        quarantined=False,
-                        reason="nominal",
-                    )
-                )
+        verdict = adjudication or self.adjudicate_stations(shard, calibration)
+        for st_id in verdict.damped_stations:
+            self._damped_history[st_id] = self._damped_history.get(st_id, 0) + 1
 
         admitted = len(quarantined_reasons) == 0
         return GateAdmissionResult(
             admitted=admitted,
             calibration_rev=calibration.version_id,
             config_digest=calibration.config_digest,
-            damped_stations=tuple(damped_stations),
+            damped_stations=verdict.damped_stations,
             quarantined_reasons=tuple(quarantined_reasons),
-            harmonic_log_partition=weight_report.log_partition,
-            station_decisions=tuple(decisions),
+            harmonic_log_partition=verdict.log_partition,
+            station_decisions=verdict.decisions,
+            quarantined_stations=verdict.quarantined_stations,
         )

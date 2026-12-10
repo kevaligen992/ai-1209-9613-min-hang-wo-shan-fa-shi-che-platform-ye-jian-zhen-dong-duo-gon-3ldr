@@ -28,6 +28,7 @@ PYTHONPATH=src python3 -m turbofan_tip_vib.cli serve --host 0.0.0.0 --port 8000
 
 - **Order- and split-invariant reduction**: single-frame, micro-batch, full-batch, arbitrary station permutations, and multi-shard merges produce identical flutter risk features and gradient updates.
 - **Zero-contribution masking**: blind-zone probes, sentinel readings, padding slots, and future-timestamped frames are isolated with exact zero weight and zero contamination of batch moments or gradients.
+- **Neighbor-referenced station adjudication**: per-station peak harmonic levels are judged against the median of neighboring stations — lone runaway stations are intercepted (excluded from the committed ledger, evidence recorded to the quarantine ledger), while neighbor-corroborated surges are damped rather than dropped so early-resonance precursors are preserved. Verdicts are identical under any batch split or permutation.
 - **Extreme-scale numerical stability**: DC-offset clearance signals, zero-variance flatline channels, and high-amplitude surge harmonic bursts remain finite and drift-free.
 - **Cross-module calibration versioning & retraction**: SQLite WAL ledger manages calibration snapshots with optimistic locking, idempotent batch commits, late-frame retraction, and rollback isolation across scaling, gradient accumulation, and outlier gating.
 

@@ -8,6 +8,8 @@ from typing import Sequence
 from turbofan_tip_vib.blade_gap_masker.service import BladeGapMaskerService
 from turbofan_tip_vib.flutter_shard_sum.service import FlutterShardSumService
 from turbofan_tip_vib.hangar_wal_store.contracts import CalibrationVersion
+from turbofan_tip_vib.harmonic_outlier_gate.contracts import StationAdjudication
+from turbofan_tip_vib.harmonic_outlier_gate.service import HarmonicOutlierGateService
 from turbofan_tip_vib.rotor_grad_accum.contracts import OptimizerStepResult
 from turbofan_tip_vib.rotor_grad_accum.service import RotorGradAccumService
 from turbofan_tip_vib.testcell_vib_feed.contracts import StationFrame
@@ -23,6 +25,7 @@ class TipOrderReplayService:
         self._masker = BladeGapMaskerService()
         self._reducer = FlutterShardSumService()
         self._accum = RotorGradAccumService()
+        self._gate = HarmonicOutlierGateService()
 
     def generate_synthetic_frames(
         self,
@@ -201,6 +204,182 @@ class TipOrderReplayService:
             details={"tolerance": tolerance, "shuffle_seed": seed},
         )
 
+    def _run_adjudicated_pipeline(
+        self,
+        frames: Sequence[StationFrame],
+        calibration: CalibrationVersion,
+        initial_weights: tuple[float, float, float, float],
+        window_cutoff_ms: int,
+        batch_size: int,
+        bucket_id: str,
+    ) -> tuple[OptimizerStepResult, StationAdjudication]:
+        feed_report = self._feed.ingest_frames(frames, calibration, window_cutoff_ms)
+        micro_batches = self._feed.split_micro_batches(feed_report.frames, max(1, batch_size))
+        shards = []
+        for mb_idx, mb in enumerate(micro_batches):
+            masked = self._masker.scale_and_mask_batch(mb, calibration)
+            shards.append(
+                self._reducer.reduce_shard(
+                    masked.features,
+                    initial_weights,
+                    shard_id=f"{bucket_id}-mb-{mb_idx}",
+                    calibration_rev=calibration.version_id,
+                    config_digest=calibration.config_digest,
+                )
+            )
+        merged = (
+            self._reducer.merge_shards(shards, target_shard_id=f"{bucket_id}-merged")
+            if shards
+            else self._reducer.reduce_shard(
+                (),
+                initial_weights,
+                shard_id=f"{bucket_id}-merged",
+                calibration_rev=calibration.version_id,
+                config_digest=calibration.config_digest,
+            )
+        )
+        adjudication = self._gate.adjudicate_stations(merged, calibration)
+        adjusted = self._reducer.adjust_shard_for_station_verdicts(
+            merged,
+            quarantined_stations=adjudication.quarantined_stations,
+            damped_stations=adjudication.damped_stations,
+            damping_factor=calibration.burst_damping_factor,
+        )
+        self._accum.open_bucket(bucket_id, calibration)
+        self._accum.fold_shard(bucket_id, adjusted, calibration)
+        step = self._accum.finalize_step(bucket_id, initial_weights, calibration)
+        return step, adjudication
+
+    def _run_sharded_adjudicated_pipeline(
+        self,
+        frames: Sequence[StationFrame],
+        calibration: CalibrationVersion,
+        initial_weights: tuple[float, float, float, float],
+        window_cutoff_ms: int,
+        num_shards: int = 3,
+    ) -> tuple[OptimizerStepResult, StationAdjudication]:
+        feed_report = self._feed.ingest_frames(frames, calibration, window_cutoff_ms)
+        partitions: list[list] = [[] for _ in range(num_shards)]
+        for idx, frame in enumerate(feed_report.frames):
+            partitions[idx % num_shards].append(frame)
+
+        shards = []
+        for s_idx, part in enumerate(partitions):
+            masked = self._masker.scale_and_mask_batch(part, calibration)
+            shards.append(
+                self._reducer.reduce_shard(
+                    masked.features,
+                    initial_weights,
+                    shard_id=f"adj-part-{s_idx}",
+                    calibration_rev=calibration.version_id,
+                    config_digest=calibration.config_digest,
+                )
+            )
+        merged = self._reducer.merge_shards(shards, target_shard_id="adj-sharded-merged")
+        adjudication = self._gate.adjudicate_stations(merged, calibration)
+        adjusted = self._reducer.adjust_shard_for_station_verdicts(
+            merged,
+            quarantined_stations=adjudication.quarantined_stations,
+            damped_stations=adjudication.damped_stations,
+            damping_factor=calibration.burst_damping_factor,
+        )
+        self._accum.open_bucket("adj-sharded-run", calibration)
+        self._accum.fold_shard("adj-sharded-run", adjusted, calibration)
+        step = self._accum.finalize_step("adj-sharded-run", initial_weights, calibration)
+        return step, adjudication
+
+    @staticmethod
+    def _adjudication_signature(adj: StationAdjudication) -> tuple:
+        return tuple(
+            (d.station_id, d.reason, d.damped, d.quarantined) for d in adj.decisions
+        )
+
+    def verify_adjudication_parity(
+        self,
+        frames: Sequence[StationFrame],
+        calibration: CalibrationVersion,
+        initial_weights: tuple[float, float, float, float] = (0.1, -0.05, 0.2, 0.15),
+        window_cutoff_ms: int = 10_000_000,
+        seed: int = 42,
+        tolerance: float = 1e-11,
+    ) -> ParityCheckReport:
+        """Verify neighbor-referenced verdicts and adjusted weights are split/order invariant."""
+        if not frames:
+            raise ValueError("frames must be non-empty for adjudication parity check")
+
+        full_res, full_adj = self._run_adjudicated_pipeline(
+            frames, calibration, initial_weights, window_cutoff_ms, len(frames), "adj-full"
+        )
+        single_res, single_adj = self._run_adjudicated_pipeline(
+            frames, calibration, initial_weights, window_cutoff_ms, 1, "adj-single"
+        )
+        micro_res, micro_adj = self._run_adjudicated_pipeline(
+            frames, calibration, initial_weights, window_cutoff_ms, 3, "adj-micro3"
+        )
+
+        shuffled = list(frames)
+        random.Random(seed).shuffle(shuffled)
+        shuffle_res, shuffle_adj = self._run_adjudicated_pipeline(
+            shuffled, calibration, initial_weights, window_cutoff_ms, 5, "adj-shuffle5"
+        )
+        sharded_res, sharded_adj = self._run_sharded_adjudicated_pipeline(
+            shuffled, calibration, initial_weights, window_cutoff_ms, num_shards=3
+        )
+
+        padded = list(frames) + [
+            StationFrame(
+                sample_id=f"PAD-ADJ-{i}",
+                frame_seq=9999,
+                station_id="ST-99",
+                blade_index=i,
+                rpm=8500.0,
+                capture_ts_ms=window_cutoff_ms - 10,
+                tip_clearance_um=-9999.0,
+                vib_amp_um=5000.0,
+                harmonic_db=190.0,
+                flutter_label=1.0,
+                probe_online=(i % 2 == 0),
+                is_padding=True,
+            )
+            for i in range(6)
+        ]
+        padded_res, padded_adj = self._run_adjudicated_pipeline(
+            padded, calibration, initial_weights, window_cutoff_ms, 4, "adj-padded4"
+        )
+
+        d_single = self._max_weight_diff(single_res.updated_weights, full_res.updated_weights)
+        d_micro = self._max_weight_diff(micro_res.updated_weights, full_res.updated_weights)
+        d_shuffle = self._max_weight_diff(shuffle_res.updated_weights, full_res.updated_weights)
+        d_sharded = self._max_weight_diff(sharded_res.updated_weights, full_res.updated_weights)
+        d_padded = self._max_weight_diff(padded_res.updated_weights, full_res.updated_weights)
+
+        full_sig = self._adjudication_signature(full_adj)
+        decisions_match = all(
+            self._adjudication_signature(adj) == full_sig
+            for adj in (single_adj, micro_adj, shuffle_adj, sharded_adj, padded_adj)
+        )
+        weights_ok = all(
+            d <= tolerance for d in (d_single, d_micro, d_shuffle, d_sharded, d_padded)
+        )
+        return ParityCheckReport(
+            sample_count=len(frames),
+            active_count=full_res.active_count,
+            single_vs_full_max_diff=d_single,
+            micro_vs_full_max_diff=d_micro,
+            shuffle_vs_full_max_diff=d_shuffle,
+            sharded_vs_full_max_diff=d_sharded,
+            padded_vs_clean_max_diff=d_padded,
+            all_passed=weights_ok and decisions_match,
+            reference_weights=full_res.updated_weights,
+            details={
+                "tolerance": tolerance,
+                "shuffle_seed": seed,
+                "decisions_match": decisions_match,
+                "quarantined_stations": list(full_adj.quarantined_stations),
+                "damped_stations": list(full_adj.damped_stations),
+            },
+        )
+
     def run_linear_bench(
         self,
         items: int = 800,
@@ -212,6 +391,7 @@ class TipOrderReplayService:
         cutoff = 10_000_000
         weights = (0.0, 0.0, 0.0, 0.0)
         batch_latencies_ms: list[float] = []
+        gate_interventions = 0
 
         tracemalloc.start()
         t0 = time.perf_counter()
@@ -228,6 +408,15 @@ class TipOrderReplayService:
                 calibration_rev=cal.version_id,
                 config_digest=cal.config_digest,
             )
+            adjudication = self._gate.adjudicate_stations(shard, cal)
+            if adjudication.quarantined_stations or adjudication.damped_stations:
+                shard = self._reducer.adjust_shard_for_station_verdicts(
+                    shard,
+                    quarantined_stations=adjudication.quarantined_stations,
+                    damped_stations=adjudication.damped_stations,
+                    damping_factor=cal.burst_damping_factor,
+                )
+                gate_interventions += 1
             self._accum.fold_shard("bench-epoch", shard, cal)
             batch_latencies_ms.append((time.perf_counter() - b0) * 1000.0)
 
@@ -249,4 +438,5 @@ class TipOrderReplayService:
             p95_batch_ms=sorted_lat[p95_idx],
             peak_memory_kb=peak_bytes / 1024.0,
             final_weights=step.updated_weights,
+            gate_interventions=gate_interventions,
         )

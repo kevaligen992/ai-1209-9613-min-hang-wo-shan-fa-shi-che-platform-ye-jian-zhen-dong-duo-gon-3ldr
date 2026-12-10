@@ -26,11 +26,21 @@
 - `probe_online`: Hardware probe health flag.
 - `is_padding`: Synthetic slot indicator.
 
+### Station Adjudication (`StationAdjudication` / `StationGateDecision`)
+- Computed per ingest over the merged shard's exact per-station decomposition (`StationShardStats`: active count, centered z-sums, gradient sums, and per-station peak harmonic/amp z).
+- `neighbor_ref`: Median of peer stations' peak harmonic z-scores within the same batch.
+- `deviation`: Station peak harmonic z minus `neighbor_ref` (one-sided, upward only).
+- Verdict rules (`threshold = burst_z_threshold`, `intercept_margin = 2 * threshold`):
+  - `neighbor_deviant_harmonic_intercept` (quarantined): `deviation > intercept_margin` and `max(|peak_harmonic_z|, |peak_amp_z|) > threshold`. The station is excluded from the committed weight delta and sample count; evidence is persisted to the quarantine ledger.
+  - `harmonic_burst_damped` (damped): level above `threshold` but corroborated by neighbors. Weight/gradient contributions are scaled by `burst_damping_factor`; the station stays in the main ledger (early-resonance precursors are preserved).
+  - `nominal`: full weight.
+- Verdicts are a pure function of the merged shard, so any micro-batch split, shard boundary, or input permutation yields identical decisions and identical committed weights.
+
 ## CLI Commands
 
 - `demo`: Executes an end-to-end workflow (calibration seed, micro-batch commit, late-frame retraction, calibration upgrade & rollback verification) and prints JSON diagnostics.
-- `bench --items N`: Measures throughput, P95 latency, and `tracemalloc` peak memory across `N` samples.
-- `fault-replay`: Verifies permutation parity, batch-size split parity (`1`, `3`, `N`, sharded), blind-zone masking, large DC-offset invariance, extreme surge stability, and rollback isolation.
+- `bench --items N`: Measures throughput, P95 latency, and `tracemalloc` peak memory across `N` samples with the harmonic defense line (adjudication + verdict adjustment) inside the timed loop; reports `gate_interventions`.
+- `fault-replay`: Verifies permutation parity, batch-size split parity (`1`, `3`, `N`, sharded), blind-zone masking, large DC-offset invariance, extreme surge stability, rollback isolation, and adjudication parity under a runaway-station burst.
 - `serve --host H --port P`: Starts the `ThreadingHTTPServer` endpoint listener.
 
 ## HTTP API Endpoints
@@ -39,6 +49,6 @@
 - `GET /routes`: List of registered API routes.
 - `GET /api/v1/calibrations`: Active and historical calibration versions plus current `lock_rev`.
 - `POST /api/v1/calibrations/rollback`: Optimistic-locked calibration rollback (`target_version`, `expected_lock_rev`).
-- `POST /api/v1/testcell/ingest`: Ingest a batch of station readings with `idempotency_key`, `window_cutoff_ms`, and optional `batch_size`.
+- `POST /api/v1/testcell/ingest`: Ingest a batch of station readings with `idempotency_key`, `window_cutoff_ms`, and optional `batch_size`. The response lists `damped_stations` and `quarantined_stations` (intercepted runaway stations excluded from the committed delta).
 - `POST /api/v1/frames/retract`: Retract a late or corrupted `frame_seq` (`expected_lock_rev`) and recompute active ledger totals.
 - `GET /api/v1/ledger/summary`: Current committed batch count, active weight vector, retracted frames, and quarantined anomalies.

@@ -42,6 +42,7 @@ class LinearBenchReport:
     p95_batch_ms: float
     peak_memory_kb: float
     final_weights: tuple[float, float, float, float]
+    gate_interventions: int = 0
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -53,4 +54,5 @@ class LinearBenchReport:
             "p95_batch_ms": round(self.p95_batch_ms, 4),
             "peak_memory_kb": round(self.peak_memory_kb, 2),
             "final_weights": list(self.final_weights),
+            "gate_interventions": self.gate_interventions,
         }
